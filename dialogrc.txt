@@ -1,0 +1,8 @@
+# Dialog configuration file - /etc/dialogrc for all, ~/.dialogrc for specific users
+
+screen_color = (BLACK,GREEN,ON)
+
+title_color = (WHITE,GREEN,ON)
+border_color = (WHITE,GREEN,ON)
+button_active_color = (WHITE,GREEN,ON)
+button_inactive_color = (WHITE,BLACK,ON)
