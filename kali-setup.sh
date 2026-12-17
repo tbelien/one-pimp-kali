@@ -599,12 +599,13 @@ DLG_BACKTITLE="Kali Setup v$SCRIPT_VERSION"
 dlg() { dialog --cr-wrap --no-collapse --backtitle "$DLG_BACKTITLE" "$@" 3>&1 1>&2 2>&3; }
 
 confirm_quit() {
-    if dialog --backtitle "$DLG_BACKTITLE" --title "Quit?" --defaultno \
-        --yesno "Do you really want to quit the wizard?\n\nNothing has been changed yet." 9 50; then
-        clear
-        echo "Cancelled by user, nothing was changed."
-        exit 0
-    fi
+    dialog --backtitle "$DLG_BACKTITLE" --title "Quit?" --defaultno \
+        --yesno "Do you really want to quit the wizard?\n\nNothing has been changed yet." 9 50
+    case $? in
+        0) clear; echo "Cancelled by user, nothing was changed."; exit 0 ;;
+        1) return 0 ;;
+        *) dialog_abort 255 ;;
+    esac
 }
 
 module_title() {   # module_name -> description from MODULES
@@ -688,6 +689,7 @@ ask_password() {   # title text allow_empty(1/0) -> REPLY_PW
 }
 
 setup_dialog_theme() {
+    [[ -n ${NO_THEME:-} ]] && return 0
     if [[ -f $SCRIPT_DIR/dialogrc.txt ]]; then
         DIALOGRC_TMP=$(mktemp)
         tr -d '\r' < "$SCRIPT_DIR/dialogrc.txt" > "$DIALOGRC_TMP"
@@ -704,20 +706,60 @@ preflight() {
         exit 1
     fi
 
-    echo "Checking internet connectivity..."
-    if ! curl -fsS --max-time 15 -o /dev/null http://http.kali.org/README 2>/dev/null \
-        && ! ping -c1 -W5 1.1.1.1 >/dev/null 2>&1; then
-        echo "No internet connection (http.kali.org). Check the network and run again." >&2
-        exit 1
+    echo "[*] Checking internet connectivity..."
+    if ! curl -sS --max-time 15 -o /dev/null http://http.kali.org/ 2>/dev/null \
+        && ! getent hosts http.kali.org >/dev/null 2>&1; then
+        echo "[!] http.kali.org is not reachable (no internet, DNS or proxy issue)." >&2
+        local ans
+        read -r -p "    Continue anyway? [y/N] " ans
+        [[ $ans == [yYaA]* ]] || exit 1
     fi
 
     if ! command -v dialog >/dev/null 2>&1; then
-        echo "Installing 'dialog' for the interactive menu..."
-        apt_get install dialog >/dev/null 2>&1 || { apt_update >/dev/null 2>&1; apt_get install dialog; } || {
-            echo "Failed to install 'dialog'." >&2
+        echo "[*] Installing 'dialog' for the interactive menu (apt may wait for a lock held by automatic updates)..."
+        if ! apt_get install dialog; then
+            echo "[*] Running apt update and retrying..."
+            apt_update && apt_get install dialog
+        fi
+        if ! command -v dialog >/dev/null 2>&1; then
+            echo "[-] Failed to install 'dialog' - see the apt output above." >&2
             exit 1
-        }
+        fi
     fi
+}
+
+# Make sure dialog can actually draw; fall back to the default theme if the
+# custom one breaks it, and show the real error instead of exiting silently.
+check_dialog() {
+    local errf rc
+    errf=$(mktemp)
+    dialog --infobox "Starting Kali Setup..." 3 40 2>"$errf"; rc=$?
+    if ((rc != 0)) && [[ -n ${DIALOGRC:-} ]]; then
+        unset DIALOGRC
+        dialog --infobox "Starting Kali Setup..." 3 40 2>"$errf"; rc=$?
+    fi
+    if ((rc != 0)); then
+        clear
+        echo "[-] 'dialog' cannot start (exit code $rc):" >&2
+        cat "$errf" >&2
+        echo "    TERM=${TERM:-unset}, terminal size: $(stty size 2>/dev/null || echo unknown) (needs at least 24x80)" >&2
+        rm -f "$errf"
+        exit 1
+    fi
+    rm -f "$errf"
+}
+
+# Handle a non-zero dialog exit code: 1 = user pressed No/Exit, anything else
+# (ESC, or a dialog error) must not vanish silently.
+dialog_abort() {   # exit_code
+    if [[ $1 == 1 ]]; then
+        clear
+        echo "Cancelled by user, nothing was changed."
+        exit 0
+    fi
+    echo
+    echo "[-] dialog exited with code $1 (ESC or error) - nothing was changed." >&2
+    exit 1
 }
 
 # ---------------------------------------------------------------------------
@@ -728,7 +770,8 @@ wizard() {
     local e name desc def out
 
     # --- welcome
-    if ! dlg --title "Kali Setup" --yes-label "Continue" --no-label "Exit" --yesno \
+    local rc=0
+    dlg --title "Kali Setup" --yes-label "Continue" --no-label "Exit" --yesno \
 "This wizard sets up a fresh Kali Linux.
 
 It asks for everything first, then the installation
@@ -737,9 +780,8 @@ runs unattended (it may take tens of minutes).
 Target user:  $TARGET_USER  ($TARGET_HOME)
 Install log:  $LOG_FILE
 
-Controls: arrows, SPACE = select, TAB = buttons, ENTER = OK" 17 64; then
-        clear; exit 0
-    fi
+Controls: arrows, SPACE = select, TAB = buttons, ENTER = OK" 17 64 || rc=$?
+    ((rc == 0)) || dialog_abort "$rc"
 
     # --- distribution check
     if ! grep -q '^ID=kali' /etc/os-release 2>/dev/null; then
@@ -923,9 +965,9 @@ other machines? (otherwise only https://127.0.0.1:9392)" "$listen_def"; then
     is_mod shell  && summary+="tmux autostart: $([[ $CFG_TMUX_AUTOSTART == 1 ]] && echo yes || echo no)\n"
     summary+="\nStart the installation? No further input will be needed."
 
-    if ! dlg --title "Summary" --yes-label "Start" --no-label "Exit" --yesno "$summary" 0 0; then
-        clear; echo "Cancelled by user, nothing was changed."; exit 0
-    fi
+    rc=0
+    dlg --title "Summary" --yes-label "Start" --no-label "Exit" --yesno "$summary" 0 0 || rc=$?
+    ((rc == 0)) || dialog_abort "$rc"
 }
 
 # ---------------------------------------------------------------------------
@@ -1498,7 +1540,10 @@ usage() {
     cat <<EOF
 kali-setup.sh v$SCRIPT_VERSION - interactive setup for a fresh Kali Linux
 
-Usage:  sudo ./kali-setup.sh
+Usage:  sudo ./kali-setup.sh [--no-theme]
+
+  --no-theme   use the default dialog colors instead of dialogrc.txt
+  -V           print the version
 
 All options are chosen in the wizard at the start, then the installation
 runs unattended. Log: $LOG_FILE (override with the LOG_FILE variable).
@@ -1509,6 +1554,7 @@ main() {
     case ${1:-} in
         -h|--help)    usage; exit 0 ;;
         -V|--version) echo "$SCRIPT_VERSION"; exit 0 ;;
+        --no-theme)   NO_THEME=1 ;;
     esac
     require_root "$@"
     trap on_exit EXIT
@@ -1516,6 +1562,7 @@ main() {
     detect_user
     preflight
     setup_dialog_theme
+    check_dialog
     wizard
     run_install
     finish
